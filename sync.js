@@ -40,7 +40,9 @@
    three ways, so a change made on one device is never lost because of an
    unrelated change on another. Inside JSON values, objects are merged field by
    field, lists of items with an "id" (or "key") item by item, lists of plain
-   values as sets. When both devices changed the same thing, the latest wins. */
+   values as sets. When both devices changed the same thing, the latest wins.
+   Only a removal made by the app itself (localStorage.removeItem on this page) is
+   sent as a deletion: a key lost any other way is taken back from the other side. */
 (function () {
   if (window.__appSync) return; window.__appSync = true;
   var C = typeof APP_SYNC !== 'undefined' ? APP_SYNC : window.APP_SYNC;
@@ -195,8 +197,9 @@
   var S = parse(get(K_STATE), {});
   S.remote = S.remote || null; // last file both sides agreed on: {data, t}
   S.t = S.t || {};             // when each key last changed on this device
+  S.gone = S.gone || {};       // keys this app removed itself since the last round
   var status = { state: 'idle', msg: '', got: false }, busy = false, again = false, gen = 0, timer = 0, applying = false, form = { open: false };
-  var saveState = function () { put(K_STATE, JSON.stringify({ remote: S.remote, t: S.t, sha: S.sha, etag: S.etag, last: S.last, dirty: S.dirty })); };
+  var saveState = function () { put(K_STATE, JSON.stringify({ remote: S.remote, t: S.t, gone: S.gone, sha: S.sha, etag: S.etag, last: S.last, dirty: S.dirty })); };
   var token = function () { if (get(K_OFF)) return ''; return get(K_APP) || get(K_SHARED) || ''; };
   var device = function () { return get(K_DEV) || guessDevice(); };
   function snapshot() {
@@ -207,8 +210,9 @@
   var sameAsBase = function (snap) { return eq(snap, S.remote ? S.remote.data : {}); };
 
   /* ---------- watch this app's own saves ---------- */
-  function touched(k) {
+  function touched(k, removed) {
     if (applying || !tracked(k)) return;
+    if (removed) S.gone[k] = 1; else delete S.gone[k];
     S.t[k] = Date.now(); S.dirty = true; gen++; saveState(); render(); schedule(1200);
   }
   Storage.prototype.setItem = function (k, v) {
@@ -219,7 +223,7 @@
   Storage.prototype.removeItem = function (k) {
     var mine = this === LS && tracked(String(k)), before = mine ? get(String(k)) : null;
     rawDel.apply(this, arguments);
-    if (mine && before !== null) touched(String(k));
+    if (mine && before !== null) touched(String(k), true);
   };
 
   /* ---------- GitHub ---------- */
@@ -250,9 +254,15 @@
       if (!r.ok) throw why(r);
       var tag = r.headers.get('etag');
       return r.json().then(function (j) {
+        // Over 1 MB GitHub leaves the content out: fetch the blob by its sha, which is exactly this version.
         var text = j.content ? Promise.resolve(b64dec(j.content)) :
-          call('/repos/' + REPO + '/contents/' + FILE, { headers: { Accept: 'application/vnd.github.raw' } }).then(function (q) { if (!q.ok) throw why(q); return q.text(); });
-        return text.then(function (t) { return { file: parse(t, null), sha: j.sha, etag: tag }; });
+          call('/repos/' + REPO + '/git/blobs/' + j.sha).then(function (q) { if (!q.ok) throw why(q); return q.json(); }).then(function (b) { return b64dec(b.content || ''); });
+        return text.then(function (t) {
+          var f = parse(t, null);
+          // A file that is there but could not be read is never taken as empty: that would delete everything.
+          if (!f || typeof f !== 'object' || !f.data || typeof f.data !== 'object') throw fail('other', 'unreadable');
+          return { file: f, sha: j.sha, etag: tag };
+        });
       });
     });
   }
@@ -287,23 +297,30 @@
   }
   function round(keepalive) {
     return readFile().then(function (got) {
-      if (got.same && !S.dirty) return 'done';
+      var lost = S.remote && Object.keys(S.remote.data).some(function (k) { return get(k) == null && !S.gone[k]; });
+      if (got.same && !S.dirty && !lost) return 'done';
       var remote = got.same ? S.remote : got.file && got.file.data ? { data: got.file.data, t: got.file.t || {} } : { data: {}, t: {} };
+      // Every key gone from the shared file at once is a bad read, not something to copy here.
+      if (!got.same && got.file && S.remote && Object.keys(S.remote.data).length && !Object.keys(remote.data).length) throw fail('other', 'empty');
       var sha = got.same ? S.sha : got.sha;
       if (!got.same) S.etag = got.etag || null;
-      var mark = gen, local = snapshot();
-      var M = mergeStore(S.remote ? S.remote.data : {}, local, remote.data, S.t, remote.t);
+      var mark = gen, local = snapshot(), base = S.remote ? S.remote.data : {};
+      // A key that vanished from this device without the app removing it (storage cleared by the
+      // browser, another page of the same site, the developer tools) is not a deletion to send:
+      // the other side's copy stays and comes back here.
+      Object.keys(base).forEach(function (k) { if (!(k in local) && !S.gone[k]) local[k] = base[k]; });
+      var M = mergeStore(base, local, remote.data, S.t, remote.t);
       apply(M.data, M.t);
       if (eq(M.data, remote.data)) {
         S.remote = { data: M.data, t: M.t }; S.sha = sha;
-        if (gen === mark) S.dirty = false;
+        if (gen === mark) { S.dirty = false; S.gone = {}; }
         return 'done';
       }
       var file = { v: 1, app: APP, updated: new Date().toISOString(), by: device(), data: M.data, t: M.t };
       return writeFile(file, sha, keepalive).then(function (w) {
         if (w.conflict) { S.etag = null; return 'again'; }
         S.remote = { data: M.data, t: M.t }; S.sha = w.sha; S.etag = null;
-        if (gen === mark) S.dirty = false;
+        if (gen === mark) { S.dirty = false; S.gone = {}; }
         return 'done';
       });
     });
@@ -358,7 +375,7 @@
     if (!k) { form.err = T().empty; render(); return; }
     put(K_APP, k); if (!get(K_SHARED)) put(K_SHARED, k); del(K_OFF);
     if (d) put(K_DEV, d);
-    S = { t: S.t || {} }; status.state = 'busy'; status.msg = ''; form.open = false; form.err = ''; render();
+    S = { t: S.t || {}, gone: {} }; status.state = 'busy'; status.msg = ''; form.open = false; form.err = ''; render();
     sync();
   }
   var refused = function () { return status.state === 'err' && /^(badkey|denied|norepo)$/.test(status.msg); };
@@ -438,6 +455,7 @@
     var w = T(), on = !!token();
     if (host.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return; // don't wipe what is being typed
     if (!on || form.open) {
+      host.classList.remove('as-quiet'); paintLine('');
       host.innerHTML = '<h3>' + esc(w.title) + '</h3>' + (form.open ?
         '<form autocomplete="off"><div class="as-msg">' + esc(w.intro) + ' (' + esc(REPO) + ').</div>' +
         '<label>' + esc(w.keyL) + '<input name="k" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="github_pat_…"></label>' +
@@ -452,6 +470,9 @@
     var msg = st === 'busy' ? w.busy : st === 'err' ? (w[status.msg] || w.other).replace('{r}', REPO).replace('{s}', status.code || '') :
       st === 'view' ? w.view : w.on + ' · ' + ago(S.last);
     var extra = status.got && Date.now() - status.got < 90000 && st === 'ok' ? w.got : S.dirty && st !== 'busy' ? w.pending : '';
+    // a quiet state (synced, syncing, view only) can fold into the one-line footer of updates.js; an error stays open
+    host.classList.toggle('as-quiet', st !== 'err');
+    paintLine('<span class="as-dot ' + dot + '"></span>' + esc(msg));
     host.innerHTML = '<h3>' + esc(w.title) + '</h3>' +
       '<div class="as-msg" aria-live="polite"><span class="as-dot ' + dot + '"></span>' + esc(msg) + '</div>' +
       (extra ? '<div class="as-msg">' + esc(extra) + '</div>' : '') +
@@ -461,9 +482,17 @@
       '<button class="as-link" type="button" data-as="disc">' + esc(w.disc) + '</button>';
   }
 
+  // The one-line summary shown by updates.js in the folded footer: any element with data-as-line.
+  var lineHtml = '';
+  function paintLine(h) {
+    if (h != null) lineHtml = h;
+    var l = document.querySelectorAll('[data-as-line]');
+    for (var i = 0; i < l.length; i++) if (l[i].innerHTML !== lineHtml) l[i].innerHTML = lineHtml;
+  }
+
   /* ---------- when to sync ---------- */
   if (S.dirty || !sameAsBase(snapshot())) S.dirty = true;
-  window.appSync = { sync: function () { S.etag = null; return sync(); }, repo: REPO, status: info };
+  window.appSync = { sync: function () { S.etag = null; return sync(); }, repo: REPO, status: info, paint: function () { paintLine(); } };
   var prev = window.beforeAppUpdate; // updates.js waits for this before reloading into a new version
   window.beforeAppUpdate = function () { return Promise.resolve(typeof prev === 'function' ? prev() : 0).then(function () { return S.dirty ? sync() : 0; }); };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount); else mount();
