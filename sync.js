@@ -12,6 +12,10 @@
        lock: true,                        // default: without a key the app shows only the key screen
        grow: /^game\.level\./             // optional: keys holding a number that only goes up (a RegExp, or a list
                                           // of them and of prefixes): changed on both devices, the larger one stays
+       merge: function (key, base, here, there, hereIsLatest) {...}, // optional: the app's own rule for a key (raw
+                                          // strings; base may be undefined); returns undefined for the usual rule
+       first: true                        // optional: this file is loaded BEFORE the app's own scripts (see "Storage
+                                          // that goes back")
      };
    Optional: <div id="app-sync"></div> where the section goes; without it the
    section goes just before #app-updates, or at the end of the page.
@@ -50,7 +54,14 @@
    "grow" keys: there the larger number wins, so a level reached offline on one device and
    a further one reached on the other are both kept.
    Only a removal made by the app itself (localStorage.removeItem on this page) is
-   sent as a deletion: a key lost any other way is taken back from the other side. */
+   sent as a deletion: a key lost any other way is taken back from the other side.
+
+   Storage that goes back: on an iPad, localStorage was seen returning to what it held three days
+   before; those old values then differed from the last agreed version, passed for new changes and
+   were sent over the good ones. With first: true every save of the app goes through this file, so a
+   value that changed without it is known to be such a return: it is never sent, and the last good
+   value is put back, at opening before the app reads anything, then at each round. The saves not sent
+   yet are also kept in IndexedDB (gsync/mine), a second place to find them again. */
 (function () {
   if (window.__appSync) return; window.__appSync = true;
   var C = typeof APP_SYNC !== 'undefined' ? APP_SYNC : window.APP_SYNC;
@@ -64,7 +75,7 @@
   var LS; try { LS = window.localStorage; LS.getItem('x'); } catch (e) { return; }
 
   var K_SHARED = 'gsync.key', K_APP = 'gsync.key.' + APP, K_OFF = 'gsync.off.' + APP,
-    K_DEV = 'gsync.device', K_STATE = 'gsync.state.' + APP;
+    K_DEV = 'gsync.device', K_STATE = 'gsync.state.' + APP, K_MINE = 'gsync.mine.' + APP;
   var isOwn = function (k) { return typeof k === 'string' && k.indexOf('gsync.') === 0; };
   var tracked = function (k) {
     if (typeof k !== 'string' || isOwn(k)) return false;
@@ -199,6 +210,7 @@
       if (seen[k]) return; seen[k] = true;
       var b = base[k], l = local[k], r = remote[k], a = tl[k] || 0, z = tr[k] || 0, v;
       if (l === r) v = l;
+      else if (l !== undefined && r !== undefined && C.merge && (v = C.merge(k, b, l, r, a > z)) !== undefined) v = String(v);
       else if (l === b) v = r;
       else if (r === b) v = l;
       else if (l === undefined) v = r;
@@ -218,13 +230,37 @@
   if (C.testOnly) return;
 
   /* ---------- state ---------- */
+  var STRICT = C.first === true;
   var S = parse(get(K_STATE), {});
   S.remote = S.remote || null; // last file both sides agreed on: {data, t}
   S.t = S.t || {};             // when each key last changed on this device
   S.gone = S.gone || {};       // keys this app removed itself since the last round
   S.old = S.old || {};         // versions of the file this device has just replaced: {sha: when}
+  // The content weighs far more than everything else: the state keeps only its fingerprint, not a second copy (the
+  // storage of a device is about 5 MB). A content that no longer matches is read again from the repo.
+  var hash = function (v) { var h = 0x811c9dc5; for (var i = 0; i < v.length; i++) h = Math.imul(h ^ v.charCodeAt(i), 16777619); return v.length + '.' + (h >>> 0).toString(36); };
+  var hashOf = { v: null, h: '' }, contentHash = function (v) { if (hashOf.v !== v) hashOf = { v: v, h: hash(v) }; return hashOf.h; };
+  if (CONTENT && S.remote && S.remote.data && S.ch) {
+    var own = get(CONTENT);
+    if (own != null && contentHash(own) === S.ch) S.remote.data[CONTENT] = own; else { S.etag = null; S.sha = null; }
+  }
+  // What this app saved and the other side does not have yet: {key: when}. Written apart from the state, which is big.
+  (function () {
+    var m = parse(get(K_MINE), null), bt = S.remote && S.remote.t || {}, k;
+    S.mine = m && m.t || {};
+    if (m && m.gone) for (k in m.gone) S.gone[k] = 1;
+    if (!m) for (k in S.t) if (S.t[k] > (bt[k] || 0)) S.mine[k] = S.t[k]; // state written before this list existed
+    for (k in S.mine) S.t[k] = Math.max(S.t[k] || 0, S.mine[k]);
+  })();
+  var J = {};                  // the values of those saves: {key: {v: value or null when removed, t}}
   var status = { state: 'idle', msg: '', got: false }, busy = false, again = false, gen = 0, timer = 0, applying = false, form = { open: false };
-  var saveState = function () { put(K_STATE, JSON.stringify({ remote: S.remote, t: S.t, gone: S.gone, sha: S.sha, old: S.old, etag: S.etag, last: S.last, dirty: S.dirty })); };
+  var saveState = function () {
+    var R = S.remote, ch;
+    if (CONTENT && R && R.data && R.data[CONTENT] != null) { var d = {}; for (var k in R.data) if (k !== CONTENT) d[k] = R.data[k]; ch = contentHash(R.data[CONTENT]); R = { data: d, t: R.t }; }
+    put(K_STATE, JSON.stringify({ remote: R, ch: ch, t: S.t, gone: S.gone, sha: S.sha, old: S.old, etag: S.etag, last: S.last, dirty: S.dirty }));
+    saveMine();
+  };
+  var saveMine = function () { put(K_MINE, JSON.stringify({ t: S.mine, gone: S.gone })); };
   var token = function () { if (get(K_OFF)) return ''; return get(K_APP) || get(K_SHARED) || ''; };
   var device = function () { return get(K_DEV) || guessDevice(); };
   function snapshot() {
@@ -232,24 +268,112 @@
     for (var i = 0; i < LS.length; i++) { var k = LS.key(i); if (tracked(k)) { var v = get(k); if (v != null) o[k] = v; } }
     return o;
   }
-  var sameAsBase = function (snap) { return eq(snap, S.remote ? S.remote.data : {}); };
+  var baseData = function () { return S.remote ? S.remote.data : {}; };
+  var sameAsBase = function (snap) { return eq(snap, baseData()); };
+
+  /* ---------- the second place where unsent saves are kept ---------- */
+  var IDB = null;
+  function idb(mode, work) {
+    if (!IDB) IDB = new Promise(function (ok) {
+      try {
+        var q = window.indexedDB.open('gsync', 1);
+        q.onupgradeneeded = function () { q.result.createObjectStore('mine'); };
+        q.onsuccess = function () { q.result.onclose = q.result.onversionchange = function () { try { q.result.close(); } catch (e) {} IDB = null; }; ok(q.result); };
+        q.onerror = q.onblocked = function () { ok(null); };
+      } catch (e) { ok(null); }
+    });
+    return IDB.then(function (db) {
+      return db && new Promise(function (ok) {
+        try {
+          var x = db.transaction('mine', mode), out = work(x.objectStore('mine'));
+          x.oncomplete = function () { ok(out && out.result); }; x.onerror = x.onabort = function () { ok(null); };
+        } catch (e) { IDB = null; ok(null); }
+      });
+    });
+  }
+  var range = function () { return window.IDBKeyRange.bound(APP + '|', APP + '|\uffff'); };
+  var late = {}, lateOn = false;
+  function keep(k) { // the last value of each key, once the current task is over
+    late[k] = J[k] || null; if (lateOn) return; lateOn = true;
+    Promise.resolve().then(function () {
+      var l = late; late = {}; lateOn = false;
+      return idb('readwrite', function (o) { Object.keys(l).forEach(function (k) { if (l[k]) o.put({ k: k, v: l[k].v, t: l[k].t }, APP + '|' + k); else o.delete(APP + '|' + k); }); });
+    });
+  }
+  // the saves found in IndexedDB that localStorage no longer shows become this page's own again
+  function refind() {
+    if (!STRICT || !token()) return Promise.resolve();
+    var wait = new Promise(function (ok) { setTimeout(ok, 2000); }); // a stuck database never holds the sync back
+    return Promise.race([idb('readonly', function (o) { return o.getAll(range()); }), wait]).then(function (l) {
+      (l || []).forEach(function (x) {
+        if (!x || !tracked(x.k) || J[x.k] && J[x.k].t >= x.t) return;
+        var b = S.remote && S.remote.data[x.k];
+        if (S.remote && (S.remote.t[x.k] || 0) >= x.t || (b === undefined ? null : b) === x.v) { delete J[x.k]; keep(x.k); return; } // sent since
+        J[x.k] = { v: x.v, t: x.t }; S.mine[x.k] = S.t[x.k] = x.t; S.dirty = true; gen++;
+        if (x.v == null) S.gone[x.k] = 1; else delete S.gone[x.k];
+      });
+      heal();
+    });
+  }
+
+  /* ---------- this device's real values ---------- */
+  var failed = {}; // keys received that the storage refused to write
+  // the value a key should have here; undefined when unknown
+  function want(k) { return J[k] ? J[k].v : S.mine[k] || !S.remote ? undefined : baseData()[k]; }
+  function ours() {
+    var local = snapshot(), base = baseData();
+    // A key that vanished from this device without the app removing it (storage cleared by the
+    // browser, another page of the same site, the developer tools) is not a deletion to send:
+    // the other side's copy stays and comes back here. Same for a value the app did not write (first: true).
+    Object.keys(base).forEach(function (k) {
+      if (!(k in local) ? !S.gone[k] : failed[k] || STRICT && !S.mine[k] && local[k] !== base[k]) local[k] = base[k];
+    });
+    Object.keys(J).forEach(function (k) { if (J[k].v == null) delete local[k]; else local[k] = J[k].v; });
+    return local;
+  }
+  function wrong() {
+    var base = baseData(), k, v;
+    for (k in J) if (get(k) !== J[k].v) return true;
+    for (k in base) if ((v = get(k)) == null ? !S.gone[k] : STRICT && !S.mine[k] && v !== base[k]) return true;
+    return false;
+  }
+  function heal() { if (STRICT && S.remote && wrong()) apply(ours(), {}); }
 
   /* ---------- watch this app's own saves ---------- */
-  function touched(k, removed) {
+  function touched(k, removed, v) {
     if (applying || !tracked(k)) return;
     if (removed) S.gone[k] = 1; else delete S.gone[k];
-    S.t[k] = Date.now(); S.dirty = true; gen++; saveState(); render(); schedule(1200);
+    // what an app writes by itself while it opens (first: true) never beats a change made by a person on another device
+    var t = STRICT && document.readyState === 'loading' ? Math.max(S.t[k] || 0, S.remote && S.remote.t[k] || 0) + 1 : Date.now();
+    S.mine[k] = S.t[k] = t;
+    if (STRICT && token()) { J[k] = { v: removed ? null : v, t: t }; keep(k); }
+    S.dirty = true; saveMine(); gen++; render(); schedule(1200);
   }
   Storage.prototype.setItem = function (k, v) {
-    var mine = this === LS && tracked(String(k)), before = mine ? get(String(k)) : null;
-    rawSet.apply(this, arguments);
-    if (mine && before !== String(v)) touched(String(k));
+    var mine = this === LS && tracked(String(k));
+    if (!mine) return rawSet.apply(this, arguments);
+    k = String(k); v = String(v);
+    var before = get(k), good = STRICT && k !== CONTENT ? want(k) : undefined;
+    if (good != null && before !== good) {
+      // the app has just read a value from the past: its change is carried over to the good one
+      v = mergeStore(before == null ? {} : one(k, before), one(k, v), one(k, good), one(k, 2), one(k, 1)).data[k];
+      heal(); before = null;
+    }
+    try { rawSet.call(LS, k, v); } catch (e) { if (STRICT && k !== CONTENT && before !== v) touched(k, false, v); throw e; } // full: at least it is sent
+    if (before !== v) touched(k, false, v);
   };
+  function one(k, v) { var o = {}; o[k] = v; return o; }
   Storage.prototype.removeItem = function (k) {
     var mine = this === LS && tracked(String(k)), before = mine ? get(String(k)) : null;
     rawDel.apply(this, arguments);
     if (mine && before !== null) touched(String(k), true);
   };
+  // another tab saved something: its value is the good one here too (that tab sends it)
+  if (STRICT) window.addEventListener('storage', function (e) {
+    if (!e.isTrusted || !tracked(e.key) || !token() || e.newValue === (want(e.key) === undefined ? null : want(e.key))) return;
+    J[e.key] = { v: e.newValue, t: Date.now() }; S.mine[e.key] = S.t[e.key] = J[e.key].t; S.dirty = true; gen++;
+    if (e.newValue == null) S.gone[e.key] = 1; else delete S.gone[e.key];
+  });
 
   /* ---------- GitHub ---------- */
   function fail(kind, s) { var e = new Error(kind); e.kind = kind; e.status = s; return e; }
@@ -294,7 +418,8 @@
   function writeFile(file, sha, keepalive) {
     var body = { message: 'Sync from ' + device(), content: b64enc(JSON.stringify(file, null, 1)) };
     if (sha) body.sha = sha;
-    return call('/repos/' + REPO + '/contents/' + FILE, { method: 'PUT', body: JSON.stringify(body), keepalive: keepalive }).then(function (r) {
+    body = JSON.stringify(body); // browsers refuse a keepalive request over 64 KB: the usual one then has a chance to finish
+    return call('/repos/' + REPO + '/contents/' + FILE, { method: 'PUT', body: body, keepalive: keepalive && body.length < 60000 }).then(function (r) {
       if (r.status === 409 || r.status === 422) return { conflict: true };
       if (r.status === 403 || r.status === 404) throw fail('readonly', r.status);
       if (!r.ok) throw why(r);
@@ -315,14 +440,16 @@
   function isOld(sha) { replaced(); return !!sha && sha !== S.sha && !!S.remote && !!S.old[sha]; }
 
   /* ---------- one round ---------- */
-  function apply(data, times) {
+  // then: what must be true before the app hears of it, since it may save something at once
+  function apply(data, times, then) {
     var changed = [], now = snapshot(), olds = {};
     applying = true;
-    try {
-      Object.keys(now).forEach(function (k) { if (!(k in data)) { olds[k] = now[k]; rawDel.call(LS, k); changed.push(k); } });
-      Object.keys(data).forEach(function (k) { if (now[k] !== data[k]) { olds[k] = now[k] == null ? null : now[k]; rawSet.call(LS, k, data[k]); changed.push(k); } });
-    } catch (e) {} finally { applying = false; }
+    Object.keys(now).forEach(function (k) { if (!(k in data)) { olds[k] = now[k]; del(k); changed.push(k); } });
+    // one key the storage refuses (full) must not stop the others, nor pass for a change made here at the next round
+    Object.keys(data).forEach(function (k) { if (now[k] !== data[k]) { olds[k] = now[k] == null ? null : now[k]; put(k, data[k]); if (get(k) === data[k]) { delete failed[k]; changed.push(k); } else failed[k] = 1; } else delete failed[k]; });
+    applying = false;
     Object.keys(times).forEach(function (k) { S.t[k] = Math.max(S.t[k] || 0, times[k] || 0); });
+    if (then) then();
     if (!changed.length) return changed;
     status.got = Date.now();
     if (C.reload || (CONTENT && changed.indexOf(CONTENT) >= 0)) { saveState(); setTimeout(function () { location.reload(); }, 50); return changed; }
@@ -332,33 +459,46 @@
     try { window.dispatchEvent(new CustomEvent('appsync', { detail: { keys: changed } })); } catch (e) {}
     return changed;
   }
+  // This device now holds M and has read R: R becomes the agreed version, and only what M has more is waiting to go.
+  function rebase(R, M) {
+    var mine = {}, gone = {}, k;
+    S.remote = { data: R.data, t: R.t };
+    for (k in R.data) if (!(k in M.data)) { gone[k] = 1; mine[k] = S.t[k] = Math.max(S.t[k] || 0, (R.t[k] || 0) + 1); }
+    for (k in M.data) if (M.data[k] !== R.data[k]) mine[k] = S.t[k] = M.t[k] = Math.max(S.t[k] || 0, (R.t[k] || 0) + 1);
+    for (k in J) if (!(k in mine)) { delete J[k]; keep(k); }
+    if (STRICT) for (k in mine) { var v = gone[k] ? null : M.data[k]; if (k !== CONTENT && (!J[k] || J[k].v !== v || J[k].t !== mine[k])) { J[k] = { v: v, t: mine[k] }; keep(k); } }
+    S.mine = mine; S.gone = gone; S.dirty = Object.keys(mine).length > 0;
+  }
+  // The repo has taken M: what was sent is no longer waiting, what was saved meanwhile still is.
+  function agreed(M, mark) {
+    S.remote = { data: M.data, t: M.t };
+    Object.keys(S.mine).forEach(function (k) {
+      var v = J[k] ? J[k].v : get(k);
+      if (gen !== mark && (v == null ? k in M.data : v !== M.data[k])) return;
+      delete S.mine[k]; delete S.gone[k]; if (J[k]) { delete J[k]; keep(k); }
+    });
+    S.dirty = Object.keys(S.mine).length > 0;
+  }
   function round(keepalive) {
     return readFile().then(function (got) {
       if (!got.same && isOld(got.sha)) got = { same: true };
-      var lost = S.remote && Object.keys(S.remote.data).some(function (k) { return get(k) == null && !S.gone[k]; });
-      if (got.same && !S.dirty && !lost) return 'done';
+      if (got.same && !S.dirty && !wrong()) return 'done';
       var remote = got.same ? S.remote : got.file && got.file.data ? { data: got.file.data, t: got.file.t || {} } : { data: {}, t: {} };
       // Every key gone from the shared file at once is a bad read, not something to copy here.
       if (!got.same && got.file && S.remote && Object.keys(S.remote.data).length && !Object.keys(remote.data).length) throw fail('other', 'empty');
       var sha = got.same ? S.sha : got.sha;
       if (!got.same) S.etag = got.etag || null;
-      var mark = gen, local = snapshot(), base = S.remote ? S.remote.data : {};
-      // A key that vanished from this device without the app removing it (storage cleared by the
-      // browser, another page of the same site, the developer tools) is not a deletion to send:
-      // the other side's copy stays and comes back here.
-      Object.keys(base).forEach(function (k) { if (!(k in local) && !S.gone[k]) local[k] = base[k]; });
+      var local = ours(), base = baseData();
+      // a content that no longer matched what this device had agreed on: the repo's copy is the good one
+      if (CONTENT && S.remote && base[CONTENT] === undefined && remote.data[CONTENT] != null) local[CONTENT] = remote.data[CONTENT];
       var M = mergeStore(base, local, remote.data, S.t, remote.t);
-      apply(M.data, M.t);
-      if (eq(M.data, remote.data)) {
-        S.remote = { data: M.data, t: M.t }; S.sha = sha;
-        if (gen === mark) { S.dirty = false; S.gone = {}; }
-        return 'done';
-      }
+      var mark = gen;
+      apply(M.data, M.t, function () { rebase(remote, M); S.sha = sha; });
+      if (!S.dirty) return 'done';
       var file = { v: 1, app: APP, updated: new Date().toISOString(), by: device(), data: M.data, t: M.t };
       return writeFile(file, sha, keepalive).then(function (w) {
         if (w.conflict) { S.etag = null; return 'again'; }
-        replaced(sha); S.remote = { data: M.data, t: M.t }; S.sha = w.sha; S.etag = null;
-        if (gen === mark) { S.dirty = false; S.gone = {}; }
+        replaced(sha); S.sha = w.sha; S.etag = null; agreed(M, mark);
         return 'done';
       });
     });
@@ -370,7 +510,7 @@
     busy = true; clearTimeout(timer); status.state = 'busy'; render();
     var tries = 0;
     var go = function () {
-      return round(opts.keepalive).then(function (res) {
+      return (opts.keepalive ? Promise.resolve() : refind()).then(function () { return round(opts.keepalive); }).then(function (res) {
         if (res === 'again' && ++tries < 4) return go();
         if (res === 'again') throw fail('other', 409);
       });
@@ -413,7 +553,7 @@
     if (!k) { form.err = T().empty; render(); return; }
     put(K_APP, k); if (!get(K_SHARED)) put(K_SHARED, k); del(K_OFF);
     if (d) put(K_DEV, d);
-    S = { t: S.t || {}, gone: {} }; status.state = 'busy'; status.msg = ''; form.open = false; form.err = ''; render();
+    S = { t: S.t || {}, gone: {}, mine: {} }; J = {}; saveMine(); status.state = 'busy'; status.msg = ''; form.open = false; form.err = ''; render();
     sync();
   }
   var refused = function () { return status.state === 'err' && /^(badkey|denied|norepo)$/.test(status.msg); };
@@ -466,7 +606,7 @@
       else if (a === 'open') adult(function () { form.open = true; render(); var i = host.querySelector('input[name=k]'); if (i) i.focus(); });
       else if (a === 'cancel') { form.open = false; form.err = ''; render(); }
       else if (a === 'disc') adult(function () {
-        del(K_APP); put(K_OFF, '1'); S = { t: {} }; saveState(); status = { state: 'idle', msg: '' };
+        del(K_APP); put(K_OFF, '1'); S = { t: {}, gone: {}, mine: {} }; J = {}; saveState(); idb('readwrite', function (o) { o.delete(range()); }); status = { state: 'idle', msg: '' };
         if (LOCK && CONTENT) { del(CONTENT); location.reload(); return; }
         render();
       });
@@ -532,7 +672,8 @@
   }
 
   /* ---------- when to sync ---------- */
-  if (S.dirty || !sameAsBase(snapshot())) S.dirty = true;
+  heal(); // before the app reads anything, when it is loaded after this file
+  if (Object.keys(S.mine).length || !sameAsBase(snapshot())) S.dirty = true;
   window.appSync = { sync: function () { S.etag = null; return sync(); }, repo: REPO, status: info, paint: function () { paintLine(); } };
   var prev = window.beforeAppUpdate; // updates.js waits for this before reloading into a new version
   window.beforeAppUpdate = function () { return Promise.resolve(typeof prev === 'function' ? prev() : 0).then(function () { return S.dirty ? sync() : 0; }); };
